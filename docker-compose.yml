@@ -1,0 +1,148 @@
+name: trustgate
+
+x-logging: &logging
+  logging:
+    driver: json-file
+    options:
+      max-size: "10m"
+      max-file: "5"
+
+services:
+  zitadel:
+    image: ghcr.io/zitadel/zitadel:${ZITADEL_VERSION:?set ZITADEL_VERSION in trustgate/.env}
+    restart: unless-stopped
+    <<: *logging
+    user: "0"
+    command: start-from-init --masterkeyFromEnv --tlsMode external
+    environment:
+      ZITADEL_MASTERKEY: ${ZITADEL_MASTERKEY:?set ZITADEL_MASTERKEY in trustgate/.env}
+      ZITADEL_PORT: 8080
+      ZITADEL_EXTERNALDOMAIN: ${TRUSTGATE_DOMAIN:?set TRUSTGATE_DOMAIN in trustgate/.env}
+      ZITADEL_EXTERNALPORT: 443
+      ZITADEL_EXTERNALSECURE: "true"
+      ZITADEL_TLS_ENABLED: "false"
+      ZITADEL_DATABASE_POSTGRES_DSN: "postgresql://${ZITADEL_DB_USER:-zitadel}:${ZITADEL_DB_PASSWORD:?set ZITADEL_DB_PASSWORD in trustgate/.env}@zitadel-db:5432/${ZITADEL_DB_NAME:-zitadel}?sslmode=disable"
+      ZITADEL_FIRSTINSTANCE_ORG_NAME: ${ZITADEL_ORG_NAME:-TrustGate}
+      ZITADEL_FIRSTINSTANCE_ORG_HUMAN_USERNAME: ${ZITADEL_ADMIN_USERNAME:-admin}
+      ZITADEL_FIRSTINSTANCE_ORG_HUMAN_PASSWORD: ${ZITADEL_ADMIN_PASSWORD:?set ZITADEL_ADMIN_PASSWORD in trustgate/.env}
+      ZITADEL_FIRSTINSTANCE_ORG_HUMAN_PASSWORDCHANGEREQUIRED: "true"
+      ZITADEL_FIRSTINSTANCE_LOGINCLIENTPATPATH: /zitadel/bootstrap/login-client.pat
+      ZITADEL_FIRSTINSTANCE_ORG_LOGINCLIENT_MACHINE_USERNAME: login-client
+      ZITADEL_FIRSTINSTANCE_ORG_LOGINCLIENT_MACHINE_NAME: Automatically Initialized IAM_LOGIN_CLIENT
+      ZITADEL_FIRSTINSTANCE_ORG_LOGINCLIENT_PAT_EXPIRATIONDATE: "2099-01-01T00:00:00Z"
+      ZITADEL_DEFAULTINSTANCE_FEATURES_LOGINV2_REQUIRED: "true"
+      ZITADEL_DEFAULTINSTANCE_FEATURES_LOGINV2_BASEURI: https://${TRUSTGATE_DOMAIN}/ui/v2/login/
+      ZITADEL_OIDC_DEFAULTLOGINURLV2: https://${TRUSTGATE_DOMAIN}/ui/v2/login/login?authRequest=
+      ZITADEL_OIDC_DEFAULTLOGOUTURLV2: https://${TRUSTGATE_DOMAIN}/ui/v2/login/logout?post_logout_redirect=
+      ZITADEL_SAML_DEFAULTLOGINURLV2: https://${TRUSTGATE_DOMAIN}/ui/v2/login/login?samlRequest=
+      ZITADEL_LOGSTORE_ACCESS_STDOUT_ENABLED: "false"
+      ZITADEL_LOG_LEVEL: info
+      ZITADEL_LOG_FORMATTER_FORMAT: json
+    volumes:
+      - zitadel_bootstrap:/zitadel/bootstrap
+    healthcheck:
+      test: ["CMD", "/app/zitadel", "ready"]
+      interval: 10s
+      timeout: 30s
+      retries: 12
+      start_period: 20s
+    networks:
+      edge:
+        aliases:
+          - trustgate-zitadel
+      internal:
+    depends_on:
+      zitadel-db:
+        condition: service_healthy
+
+  zitadel-login:
+    image: ${ZITADEL_LOGIN_IMAGE:-ghcr.io/zitadel/zitadel-login}:${ZITADEL_LOGIN_VERSION:-${ZITADEL_VERSION}}
+    restart: unless-stopped
+    <<: *logging
+    user: "0"
+    environment:
+      ZITADEL_API_URL: http://zitadel:8080
+      NEXT_PUBLIC_BASE_PATH: /ui/v2/login
+      ZITADEL_SERVICE_USER_TOKEN_FILE: /zitadel/bootstrap/login-client.pat
+      ZITADEL_SESSION_COOKIE_SECRET: ${ZITADEL_LOGIN_COOKIE_SECRET:?set ZITADEL_LOGIN_COOKIE_SECRET in trustgate/.env}
+      CUSTOM_REQUEST_HEADERS: Host:${TRUSTGATE_DOMAIN},X-Forwarded-Proto:https
+    volumes:
+      - zitadel_bootstrap:/zitadel/bootstrap:ro
+    healthcheck:
+      test: ["CMD", "/bin/sh", "-c", "node /app/healthcheck.mjs http://localhost:3000/ui/v2/login/healthy"]
+      interval: 10s
+      timeout: 30s
+      retries: 12
+      start_period: 20s
+    networks:
+      edge:
+        aliases:
+          - trustgate-zitadel-login
+      internal:
+    depends_on:
+      zitadel:
+        condition: service_healthy
+
+  zitadel-db:
+    image: ${POSTGRES_IMAGE:-postgres:17-alpine}
+    restart: unless-stopped
+    <<: *logging
+    environment:
+      POSTGRES_DB: ${ZITADEL_DB_NAME:-zitadel}
+      POSTGRES_USER: ${ZITADEL_DB_USER:-zitadel}
+      POSTGRES_PASSWORD: ${ZITADEL_DB_PASSWORD}
+    volumes:
+      - zitadel_db_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${ZITADEL_DB_USER:-zitadel} -d ${ZITADEL_DB_NAME:-zitadel}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+    networks:
+      - internal
+
+  backup:
+    build:
+      context: ./backup
+      args:
+        POSTGRES_IMAGE: ${POSTGRES_IMAGE:-postgres:17-alpine}
+    image: trustgate-backup:local
+    restart: unless-stopped
+    <<: *logging
+    environment:
+      BACKUP_SCHEDULE: ${BACKUP_SCHEDULE:-0 2 * * *}
+      BACKUP_KEEP_DAILY: ${BACKUP_KEEP_DAILY:-7}
+      BACKUP_KEEP_WEEKLY: ${BACKUP_KEEP_WEEKLY:-4}
+      BACKUP_KEEP_MONTHLY: ${BACKUP_KEEP_MONTHLY:-12}
+      BACKUP_PING_URL: ${BACKUP_PING_URL:-}
+      TZ: ${TZ:-Europe/Kyiv}
+      STORAGEBOX_USER: ${STORAGEBOX_USER:?set STORAGEBOX_USER in trustgate/.env}
+      STORAGEBOX_HOST: ${STORAGEBOX_HOST:-${STORAGEBOX_USER}.your-storagebox.de}
+      RESTIC_REPOSITORY: sftp:storagebox:${STORAGEBOX_PATH:-trustgate/restic}
+      RESTIC_PASSWORD: ${RESTIC_PASSWORD:?set RESTIC_PASSWORD in trustgate/.env}
+      DB_HOST: zitadel-db
+      DB_NAME: ${ZITADEL_DB_NAME:-zitadel}
+      DB_USER: ${ZITADEL_DB_USER:-zitadel}
+      DB_PASSWORD: ${ZITADEL_DB_PASSWORD}
+    volumes:
+      - ./secrets/storagebox:/run/secrets/storagebox:ro
+      - restic_cache:/root/.cache/restic
+      - backup_local:/backups
+    networks:
+      - internal
+    depends_on:
+      zitadel-db:
+        condition: service_healthy
+
+networks:
+  edge:
+    external: true
+    name: trustgate_edge
+  internal:
+
+volumes:
+  zitadel_db_data:
+  zitadel_bootstrap:
+  restic_cache:
+  backup_local:
